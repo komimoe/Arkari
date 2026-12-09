@@ -251,6 +251,32 @@ void maskCipher(uint8_t  mask, APInt &preIndex, uint64_t objKey,
   }
 }
 
+// Mach-O relocates data pointers with rebase/chained-fixup opcodes whose target
+// field cannot carry an arbitrary 64-bit addend, so a baked-in
+// `ptrtoint(target) + Key` constant initializer is not representable there: the
+// linker either asserts (ld64 `writeChainEntry`, see komimoe/Arkari#54) or
+// silently truncates the stored value, which crashes at run time. Disable the
+// additive pointer key on Mach-O so the objects array holds plain, relocatable
+// pointers; PE/COFF and ELF carry the full addend, so the key survives there.
+// The index-permutation layers do not use this key and are unaffected either
+// way.
+uint64_t pointerEncryptionKeyForModule(const Module &M, uint64_t Key) {
+  return Triple(M.getTargetTriple()).isOSBinFormatMachO() ? 0 : Key;
+}
+
+// `llvm.ptrauth.sign` is only sound under the arm64e ABI, where the indirect
+// branch that consumes the pointer authenticates it. On baseline AArch64
+// (Linux, Android, and the default macOS Apple-Silicon target) the signed
+// pointer is branched to with a plain `br`/`blr`, which jumps to the signed
+// value and crashes. Sign only on arm64e; return -1 (no signing) elsewhere.
+int pointerAuthKeyForModule(const Module &M, int ARM64eKey) {
+  Triple T(M.getTargetTriple());
+  return (T.isAArch64() &&
+          T.getSubArch() == Triple::AArch64SubArch_arm64e)
+             ? ARM64eKey
+             : -1;
+}
+
 void createPageTable(const CreatePageTableArgs &args) {
   auto *         IntTy = getPageTableIntTy(*args.M);
   const unsigned BitWidth = IntTy->getBitWidth();

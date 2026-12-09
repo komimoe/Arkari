@@ -100,7 +100,7 @@ struct IndirectCall : public FunctionPass {
       return false;
     }
 
-    PtrEncKey = RNG();
+    PtrEncKey = pointerEncryptionKeyForModule(M, RNG());
 
     CreatePageTableArgs createPageTableArgs;
     createPageTableArgs.CountLoop = 1;
@@ -194,7 +194,6 @@ struct IndirectCall : public FunctionPass {
       }
       if (!DecryptPt)
         DecryptPt = EntryBB.getTerminator();
-      Triple T(M.getTargetTriple());
       for (auto &KV : CalleeDedupCache) {
         Function *       Callee = KV.first;
         BuildDecryptArgs buildDecrypt;
@@ -211,7 +210,7 @@ struct IndirectCall : public FunctionPass {
         buildDecrypt.ModuleKey = CalleeKeys[Callee];
         buildDecrypt.FuncKey = FuncKeys[Callee];
         buildDecrypt.PtrEncKey = PtrEncKey;
-        buildDecrypt.PtrAuthKey = T.isAArch64() ? 0 : -1;
+        buildDecrypt.PtrAuthKey = pointerAuthKeyForModule(M, 0);
         buildDecrypt.PtrAuthDisc = 0;
         auto        DecPtr = buildPageTableDecryptIR(buildDecrypt);
         IRBuilder<> SIB(DecryptPt);
@@ -254,8 +253,7 @@ struct IndirectCall : public FunctionPass {
         buildDecrypt.ModuleKey = CalleeKeys[Callee];
         buildDecrypt.FuncKey = FuncKeys[Callee];
         buildDecrypt.PtrEncKey = PtrEncKey;
-        Triple T(M.getTargetTriple());
-        buildDecrypt.PtrAuthKey = T.isAArch64() ? 0 : -1;
+        buildDecrypt.PtrAuthKey = pointerAuthKeyForModule(M, 0);
         buildDecrypt.PtrAuthDisc = 0;
         auto FnPtr = buildPageTableDecryptIR(buildDecrypt);
         FnPtr->setName("Call_" + Callee->getName());
