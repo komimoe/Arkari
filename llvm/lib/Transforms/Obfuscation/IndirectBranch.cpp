@@ -98,7 +98,7 @@ struct IndirectBranch : public FunctionPass {
       return Changed;
     }
 
-    PtrEncKey = RNG();
+    PtrEncKey = pointerEncryptionKeyForModule(M, RNG());
 
     CreatePageTableArgs createPageTableArgs;
     createPageTableArgs.CountLoop = 1;
@@ -196,8 +196,7 @@ struct IndirectBranch : public FunctionPass {
         buildDecrypt.ModuleKey = BBKeys[AddrTBB];
         buildDecrypt.FuncKey = FuncKeys[AddrTBB];
         buildDecrypt.PtrEncKey = PtrEncKey;
-        Triple T(M.getTargetTriple());
-        buildDecrypt.PtrAuthKey = T.isAArch64() ? 0 : -1;
+        buildDecrypt.PtrAuthKey = pointerAuthKeyForModule(M, 0);
         buildDecrypt.PtrAuthDisc = 0;
 
         auto            TargetPtr = buildPageTableDecryptIR(buildDecrypt);

@@ -95,7 +95,7 @@ struct IndirectGlobalVariable : public FunctionPass {
       return false;
     }
 
-    PtrEncKey = RNG();
+    PtrEncKey = pointerEncryptionKeyForModule(M, RNG());
 
     CreatePageTableArgs createPageTableArgs;
     createPageTableArgs.CountLoop = 1;
@@ -192,7 +192,6 @@ struct IndirectGlobalVariable : public FunctionPass {
       }
       if (!DecryptPt)
         DecryptPt = EntryBB.getTerminator();
-      Triple T(M.getTargetTriple());
       for (auto &KV : GVDedupCache) {
         auto *           GV = KV.first;
         BuildDecryptArgs buildDecrypt;
@@ -207,7 +206,7 @@ struct IndirectGlobalVariable : public FunctionPass {
         buildDecrypt.ModuleKey = GVKeys[GV];
         buildDecrypt.FuncKey = FuncKeys[GV];
         buildDecrypt.PtrEncKey = PtrEncKey;
-        buildDecrypt.PtrAuthKey = T.isAArch64() ? 2 : -1;
+        buildDecrypt.PtrAuthKey = pointerAuthKeyForModule(M, 2);
         buildDecrypt.PtrAuthDisc = 0;
         auto        GVPtr = buildPageTableDecryptIR(buildDecrypt);
         IRBuilder<> SIB(DecryptPt);
@@ -254,8 +253,7 @@ struct IndirectGlobalVariable : public FunctionPass {
             buildDecrypt.ModuleKey = GVKeys[GV];
             buildDecrypt.FuncKey = FuncKeys[GV];
             buildDecrypt.PtrEncKey = PtrEncKey;
-            Triple T(M.getTargetTriple());
-            buildDecrypt.PtrAuthKey = T.isAArch64() ? 2 : -1;
+            buildDecrypt.PtrAuthKey = pointerAuthKeyForModule(M, 2);
             buildDecrypt.PtrAuthDisc = 0;
             GVPtr = buildPageTableDecryptIR(buildDecrypt);
           }
