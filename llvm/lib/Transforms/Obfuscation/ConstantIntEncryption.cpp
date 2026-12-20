@@ -132,6 +132,8 @@ struct ConstantIntEncryption : public FunctionPass {
         continue;
       auto *CTI = KV.first;
       auto *Ty = CTI->getType();
+      if (Ty->isScalableTy() || CTI->getBitWidth() < 8)
+        continue;
       auto BitWidth = Ty->getPrimitiveSizeInBits().getFixedValue();
       if (BitWidth < 8)
         continue;

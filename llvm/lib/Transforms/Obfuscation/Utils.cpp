@@ -559,51 +559,106 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
   llvm_unreachable("BuildDecryptIR unreachable!!!");
 }
 
+static APInt encryptConstantAPInt(const APInt &Plain, const APInt &Key,
+                                  const APInt *XorKey, unsigned Level) {
+  APInt Enc = Plain - Key;
+  if (Level && XorKey) {
+    Enc ^= *XorKey;
+    if (Level > 1)
+      Enc ^= (*XorKey + Key);
+    if (Level > 2)
+      Enc ^= -(*XorKey);
+  }
+  return Enc;
+}
+
 Value *encryptConstant(Constant *plainConstant, Instruction *insertBefore,
                        std::mt19937_64 &rng, unsigned level) {
-  auto &Ctx = insertBefore->getContext();
-  auto  OriginValTy = plainConstant->getType();
-  if (OriginValTy->isStructTy() || OriginValTy->isArrayTy() || OriginValTy->
-      isPointerTy()) {
+  LLVMContext &Ctx = insertBefore->getContext();
+  Type *OriginValTy = plainConstant->getType();
+  if (OriginValTy->isStructTy() || OriginValTy->isArrayTy() ||
+      OriginValTy->isPointerTy() || OriginValTy->isScalableTy())
     return plainConstant;
-  }
-  unsigned BitWidth = plainConstant->getType()->getPrimitiveSizeInBits().
-                                     getFixedValue();
-  if (BitWidth < 8) {
-    return plainConstant;
-  }
-  APInt      APKey = getRandomAPIntStd(BitWidth, rng);
-  const auto Key = ConstantInt::get(IntegerType::get(Ctx, BitWidth), APKey);
 
-  const auto PlainCast =
-      ConstantExpr::getBitCast(plainConstant, Key->getType());
-  auto      Enc = ConstantExpr::getSub(PlainCast, Key);
+  // DoubleAPFloat::bitcastToAPInt() packs the dominant double in the low
+  // 64 bits, which differs from big-endian ppc_fp128 bitcast ordering.
+  if (OriginValTy->getScalarType()->isPPC_FP128Ty())
+    return plainConstant;
+
+  APInt ElemPlain;
+  if (auto *CFP = dyn_cast<ConstantFP>(plainConstant))
+    ElemPlain = CFP->getValueAPF().bitcastToAPInt();
+  else if (auto *CI = dyn_cast<ConstantInt>(plainConstant))
+    ElemPlain = CI->getValue();
+  else
+    return plainConstant;
+
+  unsigned ElemBits = ElemPlain.getBitWidth();
+  if (ElemBits < 8)
+    return plainConstant;
+
+  IntegerType *IntElemTy = IntegerType::get(Ctx, ElemBits);
+  Constant *Enc = nullptr;
+  Constant *Key = nullptr;
   Constant *XorKey = nullptr;
-  if (level) {
-    XorKey = llvm::ConstantInt::get(Key->getType(),
-                                    getRandomAPIntStd(BitWidth, rng));
-    Enc = ConstantExpr::getXor(Enc, XorKey);
-    if (level > 1) {
-      Enc = ConstantExpr::getXor(
-          Enc, ConstantExpr::get(Instruction::Add, XorKey, Key));
+
+  // Compute encrypted initializers directly in APInt (per lane for fixed
+  // vectors) so EncGV never holds an unfolded ConstantExpr that crashes
+  // AsmPrinter::lowerConstant().
+  if (auto *VecTy = dyn_cast<FixedVectorType>(OriginValTy)) {
+    unsigned NumElems = VecTy->getNumElements();
+    SmallVector<Constant *, 8> EncElems;
+    SmallVector<Constant *, 8> KeyElems;
+    SmallVector<Constant *, 8> XorKeyElems;
+    EncElems.reserve(NumElems);
+    KeyElems.reserve(NumElems);
+    if (level)
+      XorKeyElems.reserve(NumElems);
+
+    for (unsigned Lane = 0; Lane < NumElems; ++Lane) {
+      APInt LaneKey = getRandomAPIntStd(ElemBits, rng);
+      APInt LaneXorKey;
+      const APInt *LaneXorPtr = nullptr;
+      if (level) {
+        LaneXorKey = getRandomAPIntStd(ElemBits, rng);
+        LaneXorPtr = &LaneXorKey;
+        XorKeyElems.push_back(ConstantInt::get(IntElemTy, LaneXorKey));
+      }
+      APInt LaneEnc =
+          encryptConstantAPInt(ElemPlain, LaneKey, LaneXorPtr, level);
+      EncElems.push_back(ConstantInt::get(IntElemTy, LaneEnc));
+      KeyElems.push_back(ConstantInt::get(IntElemTy, LaneKey));
     }
-    if (level > 2) {
-      Enc = ConstantExpr::getXor(Enc, ConstantExpr::getNeg(XorKey));
+
+    Enc = ConstantVector::get(EncElems);
+    Key = ConstantVector::get(KeyElems);
+    if (level)
+      XorKey = ConstantVector::get(XorKeyElems);
+  } else {
+    APInt APKey = getRandomAPIntStd(ElemBits, rng);
+    APInt APXorKey;
+    const APInt *APXorPtr = nullptr;
+    if (level) {
+      APXorKey = getRandomAPIntStd(ElemBits, rng);
+      APXorPtr = &APXorKey;
+      XorKey = ConstantInt::get(IntElemTy, APXorKey);
     }
+    APInt EncAP = encryptConstantAPInt(ElemPlain, APKey, APXorPtr, level);
+    Enc = ConstantInt::get(IntElemTy, EncAP);
+    Key = ConstantInt::get(IntElemTy, APKey);
   }
-  auto EncGV = new GlobalVariable(*insertBefore->getModule(), Enc->getType(),
-                                  true,
-                                  GlobalValue::InternalLinkage, Enc);
+
+  auto *EncGV = new GlobalVariable(*insertBefore->getModule(), Enc->getType(),
+                                   /*isConstant=*/true,
+                                   GlobalValue::InternalLinkage, Enc);
   EncGV->addMetadata("noobf", *MDNode::get(Ctx, {}));
   IRBuilder<NoFolder> IRB(insertBefore);
-  Value *Load = IRB.CreateAlignedLoad(Enc->getType(), EncGV, Align{1}, true);
+  Value *Load = IRB.CreateLoad(Enc->getType(), EncGV, /*isVolatile=*/true);
   if (level) {
-    if (level > 2) {
+    if (level > 2)
       Load = IRB.CreateXor(Load, IRB.CreateNeg(XorKey));
-    }
-    if (level > 1) {
+    if (level > 1)
       Load = IRB.CreateXor(Load, IRB.CreateAdd(XorKey, Key));
-    }
     Load = IRB.CreateXor(Load, XorKey);
   }
   Load = IRB.CreateAdd(Load, Key);

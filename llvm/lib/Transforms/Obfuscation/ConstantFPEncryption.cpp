@@ -129,6 +129,8 @@ struct ConstantFPEncryption : public FunctionPass {
         continue;
       auto *CFP = KV.first;
       auto *Ty = CFP->getType();
+      if (Ty->isScalableTy() || Ty->getScalarType()->isPPC_FP128Ty())
+        continue;
       auto BitWidth = Ty->getPrimitiveSizeInBits().getFixedValue();
       if (BitWidth < 8)
         continue;

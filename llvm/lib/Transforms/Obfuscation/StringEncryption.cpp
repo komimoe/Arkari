@@ -134,7 +134,8 @@ bool StringEncryption::runOnModule(Module &M) {
   ConstantInt *Zero = ConstantInt::get(Type::getInt32Ty(Ctx), 0);
   for (GlobalVariable &GV : M.globals()) {
     if (!GV.isConstant() || !GV.hasInitializer() ||
-        GV.hasDLLExportStorageClass() || GV.isDLLImportDependent()) {
+        GV.hasDLLExportStorageClass() || GV.isDLLImportDependent() ||
+        GV.getMetadata("noobf")) {
       continue;
     }
     Constant *Init = GV.getInitializer();
