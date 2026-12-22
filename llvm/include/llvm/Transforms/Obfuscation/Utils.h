@@ -56,9 +56,11 @@ Value *encryptConstant(Constant *plainConstant, Instruction *insertBefore,
                        std::mt19937_64 &rng, unsigned level);
 APInt getRandomAPIntStd(unsigned BitWidth, std::mt19937_64 &RNG);
 
-// Returns 0 on Mach-O (whose rebase/chained-fixup relocations cannot carry an
-// arbitrary 64-bit addend on a pointer), otherwise Key unchanged. Gates the
-// additive page-table pointer key; see the definition in Utils.cpp for why.
+// Returns the additive pointer encryption key safe for M's object format and
+// pointer width: 0 on Mach-O and WebAssembly (whose pointer/table relocations
+// cannot carry arbitrary addends), a non-negative (N - 1)-bit key on N-bit
+// (< 64-bit) targets (with bit 0 cleared on ARM/Thumb for Thumb interworking
+// relocations), and Key unchanged on other 64-bit targets (such as ELF/COFF).
 uint64_t pointerEncryptionKeyForModule(const Module &M, uint64_t Key);
 
 // Returns ARM64eKey only when M targets the arm64e ABI (where PAC signing is
