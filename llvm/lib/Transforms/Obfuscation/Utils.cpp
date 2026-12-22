@@ -9,6 +9,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/TargetParser/Triple.h"
 
 #include <random>
@@ -192,6 +193,11 @@ IntegerType *getPageTableIntTy(Module &M) {
                           M.getDataLayout().getPointerSizeInBits());
 }
 
+ConstantInt *getPageTableConstant(IntegerType *Ty, uint64_t Value) {
+  return ConstantInt::get(Ty, Value, /*IsSigned=*/false,
+                          /*ImplicitTrunc=*/true);
+}
+
 void maskCipher(uint8_t  mask, APInt &preIndex, uint64_t objKey,
                 unsigned newIndex) {
   switch (mask) {
@@ -252,16 +258,31 @@ void maskCipher(uint8_t  mask, APInt &preIndex, uint64_t objKey,
 }
 
 // Mach-O relocates data pointers with rebase/chained-fixup opcodes whose target
-// field cannot carry an arbitrary 64-bit addend, so a baked-in
-// `ptrtoint(target) + Key` constant initializer is not representable there: the
-// linker either asserts (ld64 `writeChainEntry`, see komimoe/Arkari#54) or
-// silently truncates the stored value, which crashes at run time. Disable the
-// additive pointer key on Mach-O so the objects array holds plain, relocatable
-// pointers; PE/COFF and ELF carry the full addend, so the key survives there.
-// The index-permutation layers do not use this key and are unaffected either
-// way.
+// field cannot carry an arbitrary 64-bit addend (ld64 `writeChainEntry`, see
+// komimoe/Arkari#54), and WebAssembly table-index relocations
+// (`R_WASM_TABLE_INDEX_I32`/`I64`) have no addend field at all, so any non-zero
+// baked-in `ptrtoint(target) + Key` addend is dropped or mislinked there.
+// Disable the additive pointer key on Mach-O and WebAssembly so the objects
+// array holds plain relocatable pointers.
+//
+// On < 64-bit ELF/COFF targets (e.g. Win32 i686, ELF32, x32, ARM32), mask Key
+// to (PtrBits - 1) bits so it fits as a non-negative signed PtrBits-bit value
+// with headroom for section-relative symbol offsets folded into REL/COFF
+// 4-byte fixups (`FixedValue = Key + SymOffset < 2^32`). On ARM/Thumb, also
+// clear bit 0 so GNU ld.bfd's `(S + A) | T` Thumb relocation preserves the
+// Thumb bit across `+ Key` / `- Key`. The index-permutation layers do not use
+// this key and remain unaffected either way.
 uint64_t pointerEncryptionKeyForModule(const Module &M, uint64_t Key) {
-  return Triple(M.getTargetTriple()).isOSBinFormatMachO() ? 0 : Key;
+  const Triple &T = M.getTargetTriple();
+  if (T.isOSBinFormatMachO() || T.isOSBinFormatWasm())
+    return 0;
+  unsigned PtrBits = M.getDataLayout().getPointerSizeInBits();
+  if (PtrBits < 64) {
+    Key = PtrBits > 1 ? (Key & maskTrailingOnes<uint64_t>(PtrBits - 1)) : 0;
+    if (T.isARM() || T.isThumb())
+      Key &= ~uint64_t(1);
+  }
+  return Key;
 }
 
 // `llvm.ptrauth.sign` is only sound under the arm64e ABI, where the indirect
@@ -284,7 +305,7 @@ void createPageTable(const CreatePageTableArgs &args) {
   std::mt19937_64 re(args.RNG->operator()());
   std::shuffle(args.Objects->begin(), args.Objects->end(), re);
 
-  auto PtrEncKeyConst = ConstantInt::get(IntTy, args.PtrEncKey);
+  ConstantInt *PtrEncKeyConst = getPageTableConstant(IntTy, args.PtrEncKey);
   std::vector<Constant *> GVObjects;
   for (unsigned i = 0; i < args.Objects->size(); ++i) {
     auto Obj = args.Objects->at(i);
@@ -499,7 +520,7 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
   };
 
   if (args.FuncLoopCount && !args.FuncPageTable->empty()) {
-    auto ConstantFuncKey = ConstantInt::get(IntTy, args.FuncKey);
+    ConstantInt *ConstantFuncKey = getPageTableConstant(IntTy, args.FuncKey);
 
     for (int i = args.FuncPageTable->size() - 1; i >= 0; --i) {
       auto   TargetPage = args.FuncPageTable->operator[](i);
@@ -520,7 +541,7 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
     }
   }
 
-  auto ConstantModuleKey = ConstantInt::get(IntTy, args.ModuleKey);
+  ConstantInt *ConstantModuleKey = getPageTableConstant(IntTy, args.ModuleKey);
 
   for (int i = args.ModulePageTable->size() - 1; i >= 0; --i) {
     auto   TargetPage = args.ModulePageTable->operator[](i);
@@ -543,16 +564,15 @@ Value *buildPageTableDecryptIR(const BuildDecryptArgs &args) {
     }
     // Objects array stores encrypted integers: ptrtoint(Obj) + PtrEncKey
     auto EncInt = IRB.CreateLoad(IntTy, GEP);
-    auto DecInt = IRB.
-        CreateSub(EncInt, ConstantInt::get(IntTy, args.PtrEncKey));
+    Value *DecInt =
+        IRB.CreateSub(EncInt, getPageTableConstant(IntTy, args.PtrEncKey));
     Value *DecPtr = IRB.CreateIntToPtr(DecInt, args.LoadTy);
     // Optional PAC pointer signing for AArch64
     if (args.PtrAuthKey >= 0) {
       DecPtr = IRB.CreateCall(
           Intrinsic::getOrInsertDeclaration(M, Intrinsic::ptrauth_sign),
-          {DecPtr,
-           ConstantInt::get(Type::getInt32Ty(Ctx), args.PtrAuthKey),
-           ConstantInt::get(IntTy, args.PtrAuthDisc)});
+          {DecPtr, ConstantInt::get(Type::getInt32Ty(Ctx), args.PtrAuthKey),
+           ConstantInt::get(Type::getInt64Ty(Ctx), args.PtrAuthDisc)});
     }
     return DecPtr;
   }
